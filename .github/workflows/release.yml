@@ -1,0 +1,173 @@
+# The release of Computer Control for Windows, in the PUBLIC repository
+# smartguy05/computer-control-releases (as .github/workflows/release.yml there). Its master
+# copy is installer/releases-repo/release.yml in the private source repository: change it
+# there, never here. The owner's steps are in docs/RELEASING.md of that repository.
+#
+# It runs here because GitHub waits for a person's approval only in a public repository on
+# this plan. Started by hand, by somebody who may write to this repository, and by nothing else.
+#   build    compiles everything from the private source. No signing secret is in reach: every
+#            build script of every dependency runs here.
+#   release  waits for the owner's approval (the environment `release`, which alone holds the
+#            signing secrets). A fresh machine that compiles nothing: it takes exactly what
+#            `build` made (its SHA-256), signs it, checks it with the shipped updater, uploads a
+#            draft, reads it back, and makes it public.
+# This log is public. The build's own output is not shown, because the compiler quotes source.
+name: release
+run-name: Computer Control ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, as it stands on the source's main (for example 0.2.0)
+        type: string
+        required: true
+      draft:
+        description: Stop at a draft, which no computer takes
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'smartguy05/computer-control-releases' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: smartguy05/computer-control-windows
+          ref: main
+          ssh-key: ${{ secrets.WINDOWS_SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The version is the one that was asked for, and is new
+        id: source
+        shell: pwsh
+        env:
+          CCWIN_ASKED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $toml = Get-Content -Raw Cargo.toml
+          if ($toml -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') { throw "no version in Cargo.toml" }
+          if ($Matches[1] -cne $env:CCWIN_ASKED) { throw "main is version $($Matches[1]), not the one that was asked for" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/release.ps1 -Stage check -Actions
+          if ($LASTEXITCODE -ne 0) { throw "the check failed" }
+          "commit=$(git rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: The shared crates (the key is gone again before anything is built)
+        shell: pwsh
+        env:
+          SHARED_CRATES_DEPLOY_KEY: ${{ secrets.SHARED_CRATES_DEPLOY_KEY }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ci/fetch-shared.ps1
+          if ($LASTEXITCODE -ne 0) { throw "fetch-shared failed" }
+
+      - name: cargo about (the licences of the Rust crates)
+        run: cargo install cargo-about --locked --version 0.9.3 --features cli
+
+      - name: Build (no signing secret; its output is not shown)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "build.log"
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/release.ps1 -Stage build -Actions *> $log
+          if ($LASTEXITCODE -ne 0) { throw "the build failed. Its log is not shown, because this one is public: run installer\release.ps1 -Stage build on your own computer to see why" }
+
+      - name: One file of what the other machine needs, and its SHA-256
+        id: pack
+        shell: pwsh
+        run: |
+          & "$env:SystemRoot\System32\tar.exe" -cf build.tar installer/out/bin installer/out/tools installer/out/THIRD-PARTY-RUST.txt installer/out/release-build.json installer/payload/files
+          if ($LASTEXITCODE -ne 0) { throw "tar failed" }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath build.tar).Hash
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # Unsigned programs and the public speech tools; for the job below.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-build
+          path: build.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    if: github.repository == 'smartguy05/computer-control-releases' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: smartguy05/computer-control-windows
+          ref: ${{ needs.build.outputs.commit }}
+          ssh-key: ${{ secrets.WINDOWS_SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-build
+          path: ${{ runner.temp }}/build
+
+      - name: What was built, unchanged
+        shell: pwsh
+        env:
+          CCWIN_BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $tar = Join-Path $env:RUNNER_TEMP "build/build.tar"
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash -ne $env:CCWIN_BUILD_SHA256) { throw "this is not the file that was built" }
+          & "$env:SystemRoot\System32\tar.exe" -xf $tar
+          if ($LASTEXITCODE -ne 0) { throw "tar failed" }
+          Remove-Item -LiteralPath $tar
+
+      - name: WiX 3 (a pinned zip)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/get-wix.ps1 -Dir "$env:RUNNER_TEMP\wix"
+          if ($LASTEXITCODE -ne 0) { throw "get-wix failed" }
+
+      - name: Still new (a draft counts)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/release.ps1 -Stage check -Actions
+          if ($LASTEXITCODE -ne 0) { throw "the check failed" }
+
+      - name: Sign, pack and verify (nothing is compiled)
+        shell: pwsh
+        env:
+          CCWIN_SIGN_PFX_BASE64: ${{ secrets.CCWIN_SIGN_PFX_BASE64 }}
+          CCWIN_SIGN_PFX_PASSWORD: ${{ secrets.CCWIN_SIGN_PFX_PASSWORD }}
+          CCWIN_UPDATE_SIGNING_KEY: ${{ secrets.CCWIN_UPDATE_SIGNING_KEY }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/release.ps1 -Stage sign -Actions -WixDir "$env:RUNNER_TEMP\wix"
+          if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+
+      - name: Upload a draft, read it back, make it public
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CCWIN_DRAFT: ${{ inputs.draft }}
+        run: |
+          $more = if ($env:CCWIN_DRAFT -eq "true") { @("-Draft") } else { @() }
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/release.ps1 -Stage publish -Actions @more
+          if ($LASTEXITCODE -ne 0) { throw "publishing failed" }
