@@ -168,6 +168,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CCWIN_DRAFT: ${{ inputs.draft }}
         run: |
-          $more = if ($env:CCWIN_DRAFT -eq "true") { @("-Draft") } else { @() }
+          $more = @()
+          if ($env:CCWIN_DRAFT -eq "true") { $more += "-Draft" }
           powershell -NoProfile -ExecutionPolicy Bypass -File installer/release.ps1 -Stage publish -Actions @more
           if ($LASTEXITCODE -ne 0) { throw "publishing failed" }
